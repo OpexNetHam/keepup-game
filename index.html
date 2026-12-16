@@ -1,0 +1,220 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Keep-up: foot tracking test</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; color: #fff;
+    font-family: -apple-system, system-ui, sans-serif; overflow: hidden; }
+  #stage { position: fixed; inset: 0; }
+  video { display: none; }
+  canvas { width: 100%; height: 100%; display: block; object-fit: contain; }
+  #hud { position: fixed; top: 12px; left: 12px; font-size: 16px; line-height: 1.4;
+    background: rgba(0,0,0,.55); padding: 8px 12px; border-radius: 10px; pointer-events: none; }
+  #hud b { color: #7CFC9A; }
+  #start { position: fixed; inset: 0; display: flex; flex-direction: column; gap: 18px;
+    align-items: center; justify-content: center; background: #111; text-align: center; padding: 24px; }
+  #start h1 { margin: 0; font-size: 28px; }
+  #start p { margin: 0; max-width: 520px; color: #bbb; }
+  button { font-size: 20px; padding: 14px 28px; border-radius: 14px; border: 0;
+    background: #2f7bff; color: #fff; font-weight: 600; }
+  #controls { position: fixed; bottom: 14px; right: 14px; display: flex; gap: 8px; }
+  #controls button { font-size: 14px; padding: 8px 12px; background: rgba(255,255,255,.18); }
+  #err { color: #ff8080; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<div id="stage">
+  <video id="video" playsinline muted autoplay></video>
+  <canvas id="canvas"></canvas>
+</div>
+<div id="hud">Loading…</div>
+<div id="controls" hidden>
+  <button id="flip">Switch camera</button>
+</div>
+<div id="start">
+  <h1>Foot tracking test</h1>
+  <p>Prop your phone up facing you, turn on Screen Mirroring to your TV, then step back until your whole body, feet included, is in view.</p>
+  <button id="go" disabled>Loading tracker…</button>
+  <p id="err"></p>
+</div>
+
+<script type="module">
+import { FilesetResolver, PoseLandmarker } from "./lib/vision_bundle.mjs";
+
+const video = document.getElementById("video");
+const canvas = document.getElementById("canvas");
+const ctx = canvas.getContext("2d");
+const hud = document.getElementById("hud");
+const startEl = document.getElementById("start");
+const goBtn = document.getElementById("go");
+const errEl = document.getElementById("err");
+const controls = document.getElementById("controls");
+
+// MediaPipe pose landmark indexes for the legs and feet.
+const L = { lHip: 23, rHip: 24, lKnee: 25, rKnee: 26, lAnkle: 27, rAnkle: 28,
+            lHeel: 29, rHeel: 30, lToe: 31, rToe: 32 };
+const LEG_LINES = [[L.lHip, L.lKnee], [L.lKnee, L.lAnkle], [L.lAnkle, L.lHeel], [L.lHeel, L.lToe], [L.lAnkle, L.lToe],
+                   [L.rHip, L.rKnee], [L.rKnee, L.rAnkle], [L.rAnkle, L.rHeel], [L.rHeel, L.rToe], [L.rAnkle, L.rToe],
+                   [L.lHip, L.rHip]];
+
+let landmarker = null;
+let facing = "user";
+let stream = null;
+let lastVideoTime = -1;
+let fpsFrames = 0, fpsT0 = performance.now(), fps = 0;
+let delegateUsed = "";
+let wakeLock = null;
+
+function showError(msg) { errEl.textContent = msg; console.error(msg); }
+
+async function createLandmarker() {
+  const fileset = await FilesetResolver.forVisionTasks(new URL("./lib/wasm", location.href).href);
+  for (const delegate of ["GPU", "CPU"]) {
+    try {
+      landmarker = await PoseLandmarker.createFromOptions(fileset, {
+        baseOptions: { modelAssetPath: "./models/pose_landmarker_lite.task", delegate },
+        runningMode: "VIDEO",
+        numPoses: 1,
+        minPoseDetectionConfidence: 0.5,
+        minPosePresenceConfidence: 0.5,
+        minTrackingConfidence: 0.5,
+      });
+      delegateUsed = delegate;
+      return;
+    } catch (e) {
+      console.warn(`Pose tracker failed with ${delegate}`, e);
+    }
+  }
+  throw new Error("Could not start the pose tracker on this device.");
+}
+
+async function startCamera() {
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = await navigator.mediaDevices.getUserMedia({
+    audio: false,
+    video: { facingMode: facing, width: { ideal: 1280 }, height: { ideal: 720 } },
+  });
+  video.srcObject = stream;
+  await video.play();
+}
+
+async function keepAwake() {
+  try {
+    if ("wakeLock" in navigator) wakeLock = await navigator.wakeLock.request("screen");
+  } catch (e) { console.warn("Wake lock unavailable", e); }
+}
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible" && stream) keepAwake();
+});
+
+function resizeCanvas() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width = Math.round(innerWidth * dpr);
+  canvas.height = Math.round(innerHeight * dpr);
+}
+addEventListener("resize", resizeCanvas);
+resizeCanvas();
+
+// Fit the camera image inside the screen (letterboxed) and return the mapping.
+function videoRect() {
+  const vw = video.videoWidth, vh = video.videoHeight;
+  const s = Math.min(canvas.width / vw, canvas.height / vh);
+  const w = vw * s, h = vh * s;
+  return { x: (canvas.width - w) / 2, y: (canvas.height - h) / 2, w, h };
+}
+
+function draw(result) {
+  const r = videoRect();
+  const mirror = facing === "user";
+  ctx.save();
+  ctx.fillStyle = "#000";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  if (mirror) { ctx.translate(canvas.width, 0); ctx.scale(-1, 1); }
+  ctx.globalAlpha = 0.75;
+  ctx.drawImage(video, r.x, r.y, r.w, r.h);
+  ctx.globalAlpha = 1;
+
+  const pose = result?.landmarks?.[0];
+  let footInfo = "No body found. Step into view.";
+  if (pose) {
+    const P = i => ({ x: r.x + pose[i].x * r.w, y: r.y + pose[i].y * r.h, v: pose[i].visibility ?? 1 });
+    const unit = Math.max(4, r.h / 120);
+
+    // Whole body, faint.
+    ctx.strokeStyle = "rgba(255,255,255,.35)";
+    ctx.lineWidth = unit * 0.6;
+    for (const { start, end } of PoseLandmarker.POSE_CONNECTIONS) {
+      const a = P(start), b = P(end);
+      ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+    }
+    // Legs, bright.
+    ctx.strokeStyle = "#ffd23f";
+    ctx.lineWidth = unit;
+    for (const [i, j] of LEG_LINES) {
+      const a = P(i), b = P(j);
+      ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+    }
+    // Feet: big dots, colour shows how sure the tracker is.
+    const feet = [L.lAnkle, L.rAnkle, L.lHeel, L.rHeel, L.lToe, L.rToe];
+    let sure = 0;
+    for (const i of feet) {
+      const p = P(i);
+      if (p.v > 0.5) sure++;
+      ctx.fillStyle = p.v > 0.5 ? "#3cff7a" : "#ff5a5a";
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, (i === L.lToe || i === L.rToe) ? unit * 2.6 : unit * 1.8, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    footInfo = `Feet points tracked: <b>${sure}/6</b>`;
+  }
+  ctx.restore();
+
+  hud.innerHTML = `${footInfo}<br>Speed: <b>${fps}</b> fps · ${delegateUsed} · ${facing === "user" ? "front" : "back"} camera`;
+}
+
+function loop() {
+  requestAnimationFrame(loop);
+  if (!landmarker || video.readyState < 2) return;
+  if (video.currentTime === lastVideoTime) return;
+  lastVideoTime = video.currentTime;
+  const result = landmarker.detectForVideo(video, performance.now());
+  draw(result);
+  fpsFrames++;
+  const now = performance.now();
+  if (now - fpsT0 >= 1000) { fps = Math.round(fpsFrames * 1000 / (now - fpsT0)); fpsFrames = 0; fpsT0 = now; }
+}
+
+goBtn.addEventListener("click", async () => {
+  errEl.textContent = "";
+  try {
+    if (!window.isSecureContext) throw new Error("The camera only works over a secure (https) link.");
+    await startCamera();
+    await keepAwake();
+    startEl.hidden = true;
+    controls.hidden = false;
+    requestAnimationFrame(loop);
+  } catch (e) {
+    showError(`Could not start the camera: ${e.message || e}`);
+  }
+});
+
+document.getElementById("flip").addEventListener("click", async () => {
+  facing = facing === "user" ? "environment" : "user";
+  try { await startCamera(); } catch (e) { hud.textContent = `Camera switch failed: ${e.message}`; }
+});
+
+try {
+  await createLandmarker();
+  goBtn.disabled = false;
+  goBtn.textContent = "Start camera";
+  hud.textContent = "Ready";
+} catch (e) {
+  showError(e.message || String(e));
+  goBtn.textContent = "Tracker failed to load";
+}
+</script>
+</body>
+</html>
