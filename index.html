@@ -9,7 +9,9 @@
   html, body { margin: 0; height: 100%; background: #000; color: #fff;
     font-family: -apple-system, system-ui, sans-serif; overflow: hidden; }
   #stage { position: fixed; inset: 0; }
-  video { display: none; }
+  [hidden] { display: none !important; }
+  /* iOS Safari won't decode frames for a display:none video, so keep it on-page but invisible. */
+  video { position: fixed; top: 0; left: 0; width: 2px; height: 2px; opacity: 0.01; pointer-events: none; }
   canvas { width: 100%; height: 100%; display: block; object-fit: contain; }
   #hud { position: fixed; top: 12px; left: 12px; font-size: 16px; line-height: 1.4;
     background: rgba(0,0,0,.55); padding: 8px 12px; border-radius: 10px; pointer-events: none; }
